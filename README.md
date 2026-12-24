@@ -2,6 +2,8 @@
 
 A lightweight, personal macOS desktop agent I built for fun — basically a tiny floating command bar (`⌥ Space`) that can see your screen, click and type for you, run instant Mac shortcuts, and talk back in a natural voice.
 
+![Avion floating command bar with Liquid Glass](assets/avion-pill.png)
+
 ## Why I built this
 
 When I first heard about OpenAI's **Skydive**, I really wanted to try having an AI agent actually drive my Mac. The catch: I didn't have a paid ChatGPT plan. So instead of waiting around or paying for a subscription, I figured I'd build a scrappy version myself using the new **NVIDIA NOCA** and free-tier AI models (Google AI Studio / Gemini Flash Lite and NVIDIA Nemotron).
@@ -64,21 +66,44 @@ The built disk image lands at `dist/Avion-Installer.dmg`.
 
 Everything runs locally on the Mac, with only the model inference hitting free API endpoints:
 
-```text
-Avion.app (SwiftUI)
-  ├── Floating Pill UI + Menu Bar + First-Run Setup Wizard
-  ├── ScreenCaptureKit (fast screenshots, excludes Avion itself)
-  ├── CGEvent ActionExecutor (mouse clicks, typing, hotkeys, scroll)
-  ├── Apple Speech (on-device STT) + AVAudioPlayer (TTS playback)
-  └── Auto-launches FastAPI bridge on 127.0.0.1:8765
-          │
-          ├── /route        → instant macOS shortcuts, routines, or LLM routing
-          ├── /vision/*     → single-turn vision, grounding & batched step loop (Gemini Flash Lite)
-          ├── /tts          → Gemini 3.8 Flash-Lite TTS (primary) + local Kokoro-82M (offline fallback)
-          ├── SQLite        → history & saved routines (~/Library/Application Support/Avion/avion.db)
-          └── NOCA bridge   → local router (127.0.0.1:8090) + OpenShell + Colima + Docker CLI
-                                ├── noca/general & noca/planning → NVIDIA Nemotron
-                                └── noca/vision                  → Gemini Flash Lite
+```mermaid
+flowchart TB
+    subgraph Mac["macOS App (Avion.app — SwiftUI)"]
+        UI["Floating Pill UI + Menu Bar + Setup Wizard"]
+        Cap["ScreenCaptureKit (excludes Avion)"]
+        Act["CGEvent ActionExecutor (clicks, typing, hotkeys)"]
+        Audio["Apple Speech (on-device STT) + AVAudioPlayer"]
+    end
+
+    subgraph Bridge["Local FastAPI Bridge (127.0.0.1:8765)"]
+        Route["/route (shortcuts, routines, routing)"]
+        Vision["/vision/* (grounding & batched steps)"]
+        TTS["/tts (hybrid voice)"]
+        DB[("SQLite (avion.db)")]
+    end
+
+    subgraph Voice["Voice Engines"]
+        GemTTS["Gemini 3.8 Flash-Lite TTS (primary)"]
+        Kokoro["Kokoro-82M ONNX (offline fallback)"]
+    end
+
+    subgraph Noca["NOCA Sandbox Stack (Colima + OpenShell + Docker CLI)"]
+        Router["NOCA Router (127.0.0.1:8090)"]
+        Nemotron["NVIDIA Nemotron (general / planning)"]
+        GemVis["Gemini Flash Lite (vision)"]
+    end
+
+    UI --> Route
+    Cap --> Vision
+    Vision --> Act
+    Audio <--> TTS
+    Route --> DB
+    TTS --> GemTTS
+    TTS -. fallback .-> Kokoro
+    Route --> Router
+    Vision --> Router
+    Router --> Nemotron
+    Router --> GemVis
 ```
 
 - **Why Colima instead of Docker Desktop?** Lighter footprint on Apple Silicon and no heavy GUI sitting in the background.
