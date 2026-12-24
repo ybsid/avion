@@ -1,0 +1,11 @@
+.DS_Store
+.env
+backend/.venv/
+backend/avion.db
+backend/__pycache__/
+backend/**/__pycache__/
+*.pyc
+macos/.build/
+macos/.swiftpm/
+*.app
+*.log
