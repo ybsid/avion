@@ -19,10 +19,30 @@ DEFAULT_GEMINI_MODEL = "gemini-3.8-flash-lite-tts"
 DEFAULT_GEMINI_VOICE = "Kore"
 DEFAULT_GEMINI_STYLE = "clear, calm, natural, and concise assistant voice"
 
-KOKORO_DIR = Path("/Users/siddharth/.local/share/avion/kokoro")
+APP_SUPPORT_DIR = Path(
+    os.environ.get(
+        "AVION_DATA_DIR",
+        str(Path.home() / "Library" / "Application Support" / "Avion"),
+    )
+)
+LEGACY_SHARE_DIR = Path.home() / ".local" / "share" / "avion"
+
+
+def _pick_existing_path(preferred: Path, legacy: Path) -> Path:
+    if preferred.exists():
+        return preferred
+    if legacy.exists():
+        return legacy
+    return preferred
+
+
+KOKORO_DIR = _pick_existing_path(APP_SUPPORT_DIR / "kokoro", LEGACY_SHARE_DIR / "kokoro")
 KOKORO_MODEL_PATH = KOKORO_DIR / "kokoro-v1.0.onnx"
 KOKORO_VOICES_PATH = KOKORO_DIR / "voices-v1.0.bin"
-KOKORO_VENV_PYTHON = Path("/Users/siddharth/.local/share/avion/kokoro-venv/bin/python")
+KOKORO_VENV_PYTHON = _pick_existing_path(
+    APP_SUPPORT_DIR / "kokoro-venv" / "bin" / "python",
+    LEGACY_SHARE_DIR / "kokoro-venv" / "bin" / "python",
+)
 DEFAULT_KOKORO_VOICE = "af_heart"
 
 _gemini_key_cache: str | None = None

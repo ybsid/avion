@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hotkey = HotkeyManager()
     private let backend = BackendLauncher()
     private var panel: NSPanel?
+    private var setupWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var liquidGlassItem: NSMenuItem?
     private var lastEscTime: Date = .distantPast
@@ -28,6 +29,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             app.activate(options: [])
         }
         NSApp.keyWindow?.resignKey()
+    }
+
+    private func needsInitialSetup() -> Bool {
+        if UserDefaults.standard.bool(forKey: "avion.setupComplete") {
+            return false
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let appSupportVenv = "\(home)/Library/Application Support/Avion/backend-venv/bin/uvicorn"
+        let devVenv = "\(home)/avion/backend/.venv/bin/uvicorn"
+        if FileManager.default.isExecutableFile(atPath: appSupportVenv)
+            || FileManager.default.isExecutableFile(atPath: devVenv) {
+            UserDefaults.standard.set(true, forKey: "avion.setupComplete")
+            return false
+        }
+        return true
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -48,15 +64,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         setupMenuBar()
-        setupPanel()
         setupDoubleEscapeStop()
 
         hotkey.registerOptionSpace { [weak self] in
             self?.togglePanel()
         }
 
-        Task {
-            await backend.ensureRunning()
+        if needsInitialSetup() {
+            openSetupWizard()
+        } else {
+            setupPanel()
+            Task {
+                await backend.ensureRunning()
+            }
         }
     }
 
@@ -112,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liquidGlassItem = glassItem
         settingsMenu.addItem(.separator())
         settingsMenu.addItem(NSMenuItem(title: "Restart Backend", action: #selector(restartBackendAction), keyEquivalent: ""))
+        settingsMenu.addItem(NSMenuItem(title: "Run Setup Wizard…", action: #selector(openSetupWizardAction), keyEquivalent: ""))
         settingsMenu.addItem(NSMenuItem(title: "Screen Recording Permissions…", action: #selector(openScreenPerms), keyEquivalent: ""))
         settingsMenu.addItem(NSMenuItem(title: "Accessibility Permissions…", action: #selector(openAxPerms), keyEquivalent: ""))
         settingsMenu.addItem(NSMenuItem(title: "Open Avion Folder", action: #selector(openAvionFolder), keyEquivalent: ""))
@@ -159,6 +180,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liquidGlassItem?.state = next ? .on : .off
     }
     @objc private func restartBackendAction() { Task { await backend.restart(); NotificationCenter.default.post(name: NSNotification.Name("AvionRefreshHealth"), object: nil) } }
+    @objc private func openSetupWizardAction() { openSetupWizard() }
+
+    private func openSetupWizard() {
+        if let win = setupWindow {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let view = SetupView { [weak self] in
+            guard let self else { return }
+            self.setupWindow?.close()
+            self.setupWindow = nil
+            if self.panel == nil {
+                self.setupPanel()
+            } else {
+                self.panel?.makeKeyAndOrderFront(nil)
+            }
+            Task {
+                await self.backend.ensureRunning()
+            }
+        }
+        let hosting = NSHostingController(rootView: view)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 480),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Avion Setup"
+        win.center()
+        win.isReleasedWhenClosed = false
+        win.contentViewController = hosting
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        setupWindow = win
+    }
     @objc private func openScreenPerms() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
     }

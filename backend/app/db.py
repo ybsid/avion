@@ -1,14 +1,29 @@
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-DB_PATH = Path(__file__).resolve().parent.parent / "avion.db"
+LEGACY_DB_PATH = Path(__file__).resolve().parent.parent / "avion.db"
+DATA_DIR = Path(
+    os.environ.get(
+        "AVION_DATA_DIR",
+        str(Path.home() / "Library" / "Application Support" / "Avion"),
+    )
+)
+DB_PATH = DATA_DIR / "avion.db"
 
 
 def _connect() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not DB_PATH.exists() and LEGACY_DB_PATH.exists():
+        try:
+            shutil.copy2(LEGACY_DB_PATH, DB_PATH)
+        except OSError:
+            pass
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn

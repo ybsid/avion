@@ -5,14 +5,51 @@ final class BackendLauncher {
     private var uvicornProcess: Process?
     private let home = FileManager.default.homeDirectoryForCurrentUser.path
 
+    private var appSupportDir: String {
+        "\(home)/Library/Application Support/Avion"
+    }
+
+    private var logsDir: String {
+        "\(home)/Library/Logs/Avion"
+    }
+
+    private var backendDir: String {
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("backend").path,
+           FileManager.default.fileExists(atPath: "\(bundled)/app/main.py") {
+            return bundled
+        }
+        return "\(home)/avion/backend"
+    }
+
+    private var uvicornBinary: String {
+        let bundledVenv = "\(appSupportDir)/backend-venv/bin/uvicorn"
+        if FileManager.default.isExecutableFile(atPath: bundledVenv) {
+            return bundledVenv
+        }
+        return "\(home)/avion/backend/.venv/bin/uvicorn"
+    }
+
+    private var startNocaScript: String? {
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("scripts/start-noca.zsh").path,
+           FileManager.default.fileExists(atPath: bundled) {
+            return bundled
+        }
+        let local = "\(home)/.local/bin/start-noca.zsh"
+        if FileManager.default.fileExists(atPath: local) {
+            return local
+        }
+        return nil
+    }
+
     func ensureRunning() async {
+        ensureDirectories()
+
         if await isHealthy() {
             notifyHealthRefresh()
             startNocaIfNeeded()
             return
         }
 
-        // Clean up any stale/hung uvicorn process on :8765 before starting fresh
         killExistingUvicorn()
         try? await Task.sleep(nanoseconds: 250_000_000)
 
@@ -43,6 +80,12 @@ final class BackendLauncher {
         uvicornProcess = nil
     }
 
+    private func ensureDirectories() {
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+    }
+
     private func notifyHealthRefresh() {
         NotificationCenter.default.post(name: NSNotification.Name("AvionRefreshHealth"), object: nil)
     }
@@ -58,19 +101,19 @@ final class BackendLauncher {
     }
 
     private func startNocaIfNeeded() {
-        Task.detached { [home] in
-            let script = "\(home)/.local/bin/start-noca.zsh"
-            guard FileManager.default.isExecutableFile(atPath: script) else { return }
+        guard let script = startNocaScript else { return }
+        let homeCopy = home
+        let logPath = "\(logsDir)/avion-noca.log"
+        Task.detached {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
             proc.arguments = [script]
             var env = ProcessInfo.processInfo.environment
-            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(env["PATH"] ?? "/usr/bin:/bin")"
-            env["DOCKER_HOST"] = "unix://\(home)/.colima/default/docker.sock"
+            env["PATH"] = "\(homeCopy)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(env["PATH"] ?? "/usr/bin:/bin")"
+            env["DOCKER_HOST"] = "unix://\(homeCopy)/.colima/default/docker.sock"
             proc.environment = env
-            let logURL = URL(fileURLWithPath: "/tmp/avion-noca.log")
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
-            if let fh = try? FileHandle(forWritingTo: logURL) {
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+            if let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) {
                 proc.standardOutput = fh
                 proc.standardError = fh
             }
@@ -83,8 +126,7 @@ final class BackendLauncher {
     }
 
     private func startUvicorn() {
-        let backendDir = "\(home)/avion/backend"
-        let uvicornBin = "\(backendDir)/.venv/bin/uvicorn"
+        let uvicornBin = uvicornBinary
         guard FileManager.default.isExecutableFile(atPath: uvicornBin) else { return }
 
         let proc = Process()
@@ -94,8 +136,10 @@ final class BackendLauncher {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(env["PATH"] ?? "/usr/bin:/bin")"
         env["DOCKER_HOST"] = "unix://\(home)/.colima/default/docker.sock"
+        env["AVION_DATA_DIR"] = appSupportDir
         proc.environment = env
-        let logURL = URL(fileURLWithPath: "/tmp/avion-backend.log")
+
+        let logURL = URL(fileURLWithPath: "\(logsDir)/avion-backend.log")
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         if let fh = try? FileHandle(forWritingTo: logURL) {
             proc.standardOutput = fh
