@@ -137,6 +137,7 @@ final class BackendLauncher {
         env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(env["PATH"] ?? "/usr/bin:/bin")"
         env["DOCKER_HOST"] = "unix://\(home)/.colima/default/docker.sock"
         env["AVION_DATA_DIR"] = appSupportDir
+        env["AVION_API_TOKEN"] = AvionAuth.token
         proc.environment = env
 
         let logURL = URL(fileURLWithPath: "\(logsDir)/avion-backend.log")

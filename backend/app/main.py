@@ -1,30 +1,60 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
-import re
 import os
+import re
+import secrets
 import urllib.error
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, Response
 
-from .db import delete_routine, get_routine, init_db, list_history, list_routines, save_routine, update_history_state, upsert_history
+from .db import DATA_DIR, delete_routine, get_routine, init_db, list_history, list_routines, save_routine, update_history_state, upsert_history
 from .models import TaskRespondRequest, TaskStartRequest, VisionAskRequest, VisionStepRequest
 from .noca_client import NocaClient, NocaError
 from .tts import synthesize_speech, tts_status
 
+TOKEN_FILE = DATA_DIR / ".api_token"
+
+
+def _load_or_create_api_token() -> str:
+    env_token = os.environ.get("AVION_API_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if TOKEN_FILE.is_file():
+        existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    token = secrets.token_urlsafe(32)
+    TOKEN_FILE.write_text(token, encoding="utf-8")
+    os.chmod(TOKEN_FILE, 0o600)
+    return token
+
+
+API_TOKEN = _load_or_create_api_token()
+
 app = FastAPI(title="Avion Agent Bridge", version="0.1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+
+@app.middleware("http")
+async def local_auth_middleware(request: Request, call_next: Any) -> Response:
+    # Block browser-origin requests (native URLSession never sends Origin)
+    if request.headers.get("origin"):
+        return JSONResponse(status_code=403, content={"detail": "Cross-origin requests are disabled."})
+    if request.url.path == "/health":
+        return await call_next(request)
+    provided = request.headers.get("x-avion-token", "")
+    if not provided or not hmac.compare_digest(provided, API_TOKEN):
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
+
 
 init_db()
 noca = NocaClient()
@@ -83,6 +113,13 @@ async def respond_task(task_id: str, req: TaskRespondRequest) -> dict[str, Any]:
 
 @app.websocket("/ws/tasks/{task_id}")
 async def ws_task_stream(ws: WebSocket, task_id: str) -> None:
+    if ws.headers.get("origin"):
+        await ws.close(code=1008)
+        return
+    provided = ws.headers.get("x-avion-token") or ws.query_params.get("token", "")
+    if not provided or not hmac.compare_digest(provided, API_TOKEN):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     last_revision: Any = None
     last_seq: int = -1

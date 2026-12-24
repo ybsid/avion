@@ -191,6 +191,7 @@ final class VoiceService: NSObject, ObservableObject, AVAudioPlayerDelegate {
         req.httpMethod = "POST"
         req.timeoutInterval = 20.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        AvionAuth.attach(to: &req)
         let body: [String: Any] = ["text": text, "engine": "auto"]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {

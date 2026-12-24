@@ -65,6 +65,7 @@ final class AvionClient: ObservableObject {
         isRunning = true
 
         var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = ["query": trimmed, "approve_tools": approveTools]
@@ -99,6 +100,7 @@ final class AvionClient: ObservableObject {
         guard let taskID = currentTaskID,
               let url = URL(string: "\(baseURL)/tasks/\(taskID)/stop") else { return }
         var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         req.httpMethod = "POST"
         appendLog("control", "Stop requested for \(taskID)")
         do {
@@ -113,6 +115,7 @@ final class AvionClient: ObservableObject {
               let prompt = pendingPrompt,
               let url = URL(string: "\(baseURL)/tasks/\(taskID)/respond") else { return }
         var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body = ["request_id": prompt.id, "answer": answer]
@@ -128,10 +131,12 @@ final class AvionClient: ObservableObject {
     }
 
     private func connectWebSocket(taskID: String) {
-        let wsURLString = baseURL
-            .replacingOccurrences(of: "http://", with: "ws://")
-            .replacingOccurrences(of: "https://", with: "wss://")
-            + "/ws/tasks/\(taskID)"
+        let wsURLString = AvionAuth.appendTokenQuery(
+            to: baseURL
+                .replacingOccurrences(of: "http://", with: "ws://")
+                .replacingOccurrences(of: "https://", with: "wss://")
+                + "/ws/tasks/\(taskID)"
+        )
         guard let url = URL(string: wsURLString) else { return }
 
         let task = URLSession.shared.webSocketTask(with: url)
@@ -291,6 +296,7 @@ final class AvionClient: ObservableObject {
         appendLog("vision", "Sending \(frame.pixelWidth)×\(frame.pixelHeight) frame to noca/vision...")
 
         var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
@@ -331,8 +337,10 @@ final class AvionClient: ObservableObject {
 
     func loadHistory() async {
         guard let url = URL(string: "\(baseURL)/history?limit=20") else { return }
+        var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await URLSession.shared.data(for: req)
             let res = try JSONDecoder().decode(HistoryResponse.self, from: data)
             historyItems = res.items
         } catch {
@@ -345,6 +353,7 @@ final class AvionClient: ObservableObject {
         isClearing = true
         defer { isClearing = false }
         var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         req.httpMethod = "POST"
         do {
             let (data, _) = try await URLSession.shared.data(for: req)
@@ -415,6 +424,7 @@ final class AvionClient: ObservableObject {
         appendLog("ground", "Locating '\(q)' via noca/vision...")
 
         var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
@@ -517,6 +527,7 @@ final class AvionClient: ObservableObject {
             }
 
             var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let body: [String: Any] = [
@@ -645,6 +656,7 @@ final class AvionClient: ObservableObject {
         guard !trimmed.isEmpty, let url = URL(string: "\(baseURL)/route") else { return }
 
         var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["prompt": trimmed])

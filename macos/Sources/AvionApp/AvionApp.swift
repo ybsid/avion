@@ -170,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let url = URL(string: "http://127.0.0.1:8765/tasks/clear-active") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        AvionAuth.attach(to: &req)
         _ = try? await URLSession.shared.data(for: req)
     }
 
