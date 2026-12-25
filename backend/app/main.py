@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from .db import DATA_DIR, delete_routine, get_routine, init_db, list_history, list_routines, save_routine, update_history_state, upsert_history
 from .models import TaskRespondRequest, TaskStartRequest, VisionAskRequest, VisionStepRequest
 from .noca_client import NocaClient, NocaError
+from .providers import call_vision, get_gemini_api_key
 from .tts import synthesize_speech, tts_status
 
 TOKEN_FILE = DATA_DIR / ".api_token"
@@ -63,7 +64,9 @@ TERMINAL_STATES = {"completed", "failed", "stopped", "cancelled"}
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    return await noca.health()
+    data = await noca.health()
+    data["vision_direct"] = get_gemini_api_key() is not None
+    return data
 
 
 @app.post("/tasks")
@@ -195,52 +198,6 @@ async def ws_task_stream(ws: WebSocket, task_id: str) -> None:
         controller.cancel()
 
 
-ROUTER_URL = os.environ.get("NOCA_ROUTER_URL", "http://127.0.0.1:8090/v1/chat/completions")
-_router_client: Any = None
-
-
-def _get_router_client() -> Any:
-    global _router_client
-    if _router_client is not None:
-        return _router_client
-    try:
-        import httpx  # type: ignore
-
-        _router_client = httpx.Client(timeout=120.0)
-    except Exception:
-        _router_client = False
-    return _router_client
-
-
-def _call_router_vision(payload: dict[str, Any], timeout: float = 120.0) -> dict[str, Any]:
-    client = _get_router_client()
-    if client:
-        try:
-            resp = client.post(ROUTER_URL, json=payload, timeout=timeout)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Router HTTP {resp.status_code}: {resp.text[:500]}")
-            return resp.json()
-        except RuntimeError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(f"Router request failed: {exc}") from exc
-
-    req = urllib.request.Request(
-        ROUTER_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Router HTTP {exc.code}: {body[:500]}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Router request failed: {exc}") from exc
-
-
 @app.post("/vision/ask")
 async def vision_ask(req: VisionAskRequest) -> dict[str, Any]:
     dim_note = ""
@@ -266,7 +223,7 @@ async def vision_ask(req: VisionAskRequest) -> dict[str, Any]:
         "max_tokens": 1024,
     }
     try:
-        data = await asyncio.to_thread(_call_router_vision, payload)
+        data, used_provider = await asyncio.to_thread(call_vision, payload)
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -277,6 +234,7 @@ async def vision_ask(req: VisionAskRequest) -> dict[str, Any]:
     upsert_history(f"vision-{uuid.uuid4().hex[:8]}", "vision", req.prompt, "completed", clean_answer)
     return {
         "model": data.get("model", req.model),
+        "provider": used_provider,
         "answer": clean_answer,
         "usage": data.get("usage"),
     }
@@ -343,7 +301,7 @@ async def vision_ground(req: VisionAskRequest) -> dict[str, Any]:
         "max_tokens": 2048,
     }
     try:
-        data = await asyncio.to_thread(_call_router_vision, payload)
+        data, used_provider = await asyncio.to_thread(call_vision, payload)
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -353,7 +311,7 @@ async def vision_ground(req: VisionAskRequest) -> dict[str, Any]:
     parsed = _extract_json_object(raw)
 
     if not parsed or parsed.get("found") is False:
-        return {"found": False, "raw": raw, "model": data.get("model", req.model)}
+        return {"found": False, "raw": raw, "model": data.get("model", req.model), "provider": used_provider}
 
     x_norm = max(0.0, min(1000.0, float(parsed.get("x_norm", 0))))
     y_norm = max(0.0, min(1000.0, float(parsed.get("y_norm", 0))))
@@ -368,6 +326,7 @@ async def vision_ground(req: VisionAskRequest) -> dict[str, Any]:
         "logical_x": round((x_norm / 1000.0) * logical_w, 1),
         "logical_y": round((y_norm / 1000.0) * logical_h, 1),
         "model": data.get("model", req.model),
+        "provider": used_provider,
     }
 
 
@@ -411,7 +370,7 @@ async def vision_step(req: VisionStepRequest) -> dict[str, Any]:
         "temperature": 0.0,
     }
     try:
-        data = await asyncio.to_thread(_call_router_vision, payload)
+        data, used_provider = await asyncio.to_thread(call_vision, payload)
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -449,6 +408,7 @@ async def vision_step(req: VisionStepRequest) -> dict[str, Any]:
         "thought": str(parsed.get("thought") or ""),
         "actions": normalized,
         "model": data.get("model", req.model),
+        "provider": used_provider,
     }
 
 
@@ -469,6 +429,82 @@ def _run_quick_cmd(args: list[str], timeout: float = 5.0) -> tuple[bool, str]:
         return r.returncode == 0, out
     except Exception as exc:
         return False, str(exc)
+
+def _get_brightness() -> float | None:
+    try:
+        import ctypes
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        ds = ctypes.CDLL("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
+        ds.DisplayServicesGetBrightness.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+        ds.DisplayServicesGetBrightness.restype = ctypes.c_int
+        val = ctypes.c_float(0.0)
+        if ds.DisplayServicesGetBrightness(cg.CGMainDisplayID(), ctypes.byref(val)) == 0:
+            return max(0.0, min(1.0, float(val.value)))
+    except Exception:
+        pass
+    return None
+
+
+def _set_brightness(level_pct: int) -> tuple[bool, str]:
+    clamped = max(0, min(100, int(level_pct)))
+    frac = clamped / 100.0
+    try:
+        import ctypes
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        ds = ctypes.CDLL("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
+        ds.DisplayServicesSetBrightness.argtypes = [ctypes.c_uint32, ctypes.c_float]
+        ds.DisplayServicesSetBrightness.restype = ctypes.c_int
+        if ds.DisplayServicesSetBrightness(cg.CGMainDisplayID(), ctypes.c_float(frac)) == 0:
+            return True, f"Set brightness to {clamped}%."
+    except Exception:
+        pass
+    ok, _ = _run_quick_cmd(["brightness", f"{frac:.2f}"])
+    if ok:
+        return True, f"Set brightness to {clamped}%."
+    ok2, _ = _run_quick_cmd(["/opt/homebrew/bin/brightness", f"{frac:.2f}"])
+    if ok2:
+        return True, f"Set brightness to {clamped}%."
+    return False, "Could not set brightness directly on this display."
+
+
+def _adjust_brightness(delta_pct: int) -> tuple[bool, str]:
+    cur = _get_brightness()
+    if cur is not None:
+        target = max(0, min(100, int(round(cur * 100)) + delta_pct))
+        return _set_brightness(target)
+    key_code = 144 if delta_pct > 0 else 145
+    script = f'tell application "System Events" to repeat 2 times\nkey code {key_code}\nend repeat'
+    ok, _ = _run_quick_cmd(["osascript", "-e", script])
+    if ok:
+        return True, "Brightness increased." if delta_pct > 0 else "Brightness decreased."
+    return False, "Could not adjust brightness."
+
+
+def _set_dnd(enable: bool) -> tuple[bool, str]:
+    state = "On" if enable else "Off"
+    candidates = [
+        f"Turn Do Not Disturb {state}",
+        f"Do Not Disturb {state}",
+        f"DND {state}",
+        f"Set Do Not Disturb {state}",
+    ]
+    ok_list, listed = _run_quick_cmd(["shortcuts", "list"], timeout=4.0)
+    if ok_list:
+        available = {line.strip().lower(): line.strip() for line in listed.splitlines() if line.strip()}
+        for cand in candidates:
+            actual = available.get(cand.lower())
+            if actual:
+                ok_run, err = _run_quick_cmd(["shortcuts", "run", actual], timeout=8.0)
+                if ok_run:
+                    return True, f"Do Not Disturb turned {state.lower()}."
+                return False, f"Shortcut '{actual}' failed: {err}"
+    return (
+        False,
+        f"Create a 1-action Shortcut named 'Turn Do Not Disturb {state}' (Set Focus → Do Not Disturb → {state}) in the Shortcuts app for instant DND control.",
+    )
+
 
 
 @app.post("/route")
@@ -621,6 +657,55 @@ async def smart_route(req: RouteRequest) -> dict[str, Any]:
         ok, _ = await asyncio.to_thread(_run_quick_cmd, ["osascript", "-e", f"set volume output volume {lvl}"])
         if ok:
             return {"mode": "instant", "summary": f"Set volume to {lvl}%."}
+    if re.fullmatch(r"(?:volume up|increase volume|turn up (?:the )?volume|louder)", low):
+        ok, _ = await asyncio.to_thread(
+            _run_quick_cmd,
+            ["osascript", "-e", "set volume output volume ((output volume of (get volume settings)) + 15)"],
+        )
+        if ok:
+            return {"mode": "instant", "summary": "Volume up."}
+    if re.fullmatch(r"(?:volume down|decrease volume|turn down (?:the )?volume|quieter|softer)", low):
+        ok, _ = await asyncio.to_thread(
+            _run_quick_cmd,
+            ["osascript", "-e", "set volume output volume ((output volume of (get volume settings)) - 15)"],
+        )
+        if ok:
+            return {"mode": "instant", "summary": "Volume down."}
+    if re.fullmatch(r"(?:max|full) volume", low):
+        ok, _ = await asyncio.to_thread(_run_quick_cmd, ["osascript", "-e", "set volume output volume 100"])
+        if ok:
+            return {"mode": "instant", "summary": "Set volume to 100%."}
+    if re.fullmatch(r"(?:min|zero) volume", low):
+        ok, _ = await asyncio.to_thread(_run_quick_cmd, ["osascript", "-e", "set volume output volume 0"])
+        if ok:
+            return {"mode": "instant", "summary": "Set volume to 0%."}
+
+    # Instant brightness controls (DisplayServices -> brightness CLI -> key codes)
+    m_br = re.fullmatch(r"(?:set )?(?:screen )?brightness (?:to )?(\d{1,3})%?", low)
+    if m_br:
+        lvl = max(0, min(100, int(m_br.group(1))))
+        _, msg = await asyncio.to_thread(_set_brightness, lvl)
+        return {"mode": "instant", "summary": msg}
+    if re.fullmatch(r"(?:brightness up|increase brightness|turn up (?:the )?brightness|brighter|screen brighter)", low):
+        _, msg = await asyncio.to_thread(_adjust_brightness, 15)
+        return {"mode": "instant", "summary": msg}
+    if re.fullmatch(r"(?:brightness down|decrease brightness|turn down (?:the )?brightness|dimmer|dim (?:the )?screen)", low):
+        _, msg = await asyncio.to_thread(_adjust_brightness, -15)
+        return {"mode": "instant", "summary": msg}
+    if re.fullmatch(r"(?:max|full) brightness", low):
+        _, msg = await asyncio.to_thread(_set_brightness, 100)
+        return {"mode": "instant", "summary": msg}
+    if re.fullmatch(r"(?:min|lowest) brightness", low):
+        _, msg = await asyncio.to_thread(_set_brightness, 5)
+        return {"mode": "instant", "summary": msg}
+
+    # Instant Do Not Disturb (macOS Focus via Shortcuts app)
+    if re.fullmatch(r"(?:turn |enable |switch )?(?:on )?(?:dnd|do not disturb)(?: on)?", low) and not low.endswith("off") and not low.startswith(("turn off", "disable")):
+        _, msg = await asyncio.to_thread(_set_dnd, True)
+        return {"mode": "instant", "summary": msg}
+    if re.fullmatch(r"(?:turn off |disable |stop )?(?:dnd|do not disturb)(?: off)?", low):
+        _, msg = await asyncio.to_thread(_set_dnd, False)
+        return {"mode": "instant", "summary": msg}
     if re.fullmatch(r"(?:turn |enable )?dark mode(?: on)?", low):
         ok, _ = await asyncio.to_thread(_run_quick_cmd, ["osascript", "-e", 'tell app "System Events" to tell appearance preferences to set dark mode to true'])
         if ok:
@@ -672,3 +757,42 @@ async def api_tts(req: TTSRequest) -> Response:
         media_type="audio/wav",
         headers={"X-TTS-Engine": used_engine},
     )
+
+
+class TextAskRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    text: str = Field(..., min_length=1)
+
+
+@app.post("/text/ask")
+async def text_ask(req: TextAskRequest) -> dict[str, Any]:
+    snippet = req.text.strip()[:6000]
+    payload = {
+        "model": "noca/vision",
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are Avion, a concise macOS assistant. Answer clearly and directly based on the provided selected/clipboard text.",
+            },
+            {
+                "role": "user",
+                "content": f"Instruction: {req.prompt}\n\nText:\n{snippet}",
+            },
+        ],
+        "max_tokens": 512,
+        "temperature": 0.2,
+    }
+    try:
+        data, used_provider = await asyncio.to_thread(call_vision, payload)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    choices = data.get("choices") or []
+    message = choices[0].get("message", {}) if choices else {}
+    answer = (message.get("content") or message.get("reasoning_content") or "").strip()
+    upsert_history(f"text-{uuid.uuid4().hex[:8]}", "text", req.prompt, "completed", answer)
+    return {
+        "model": data.get("model", "gemini-flash-lite-latest"),
+        "provider": used_provider,
+        "answer": answer,
+    }

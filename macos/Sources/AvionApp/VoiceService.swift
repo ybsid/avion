@@ -6,6 +6,7 @@ import Speech
 final class VoiceService: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var isListening: Bool = false
     @Published var continuousSession: Bool = false
+    @Published var isPushToTalk: Bool = false
     @Published var isSpeaking: Bool = false
     @Published var speakReplies: Bool {
         didSet {
@@ -53,7 +54,33 @@ final class VoiceService: NSObject, ObservableObject, AVAudioPlayerDelegate {
             return
         }
         continuousSession = true
+        isPushToTalk = false
         await startSession()
+    }
+
+    func startPushToTalk(
+        onTranscript: @escaping @MainActor (String) -> Void,
+        onFinalCommand: (@MainActor (String) -> Void)? = nil
+    ) async {
+        savedOnTranscript = onTranscript
+        savedOnFinal = onFinalCommand
+        continuousSession = false
+        isPushToTalk = true
+        if isListening {
+            stopListening()
+        }
+        await startSession()
+    }
+
+    func stopPushToTalk() {
+        guard isPushToTalk else { return }
+        isPushToTalk = false
+        let final = lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let onFinal = savedOnFinal
+        stopListening()
+        if !final.isEmpty {
+            onFinal?(final)
+        }
     }
 
     func resumeIfContinuous() async {
@@ -140,7 +167,7 @@ final class VoiceService: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func resetSilenceTimer(onFinalCommand: (@MainActor (String) -> Void)?) {
         silenceTimer?.invalidate()
-        guard let onFinalCommand else { return }
+        guard !isPushToTalk, let onFinalCommand else { return }
         silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isListening else { return }

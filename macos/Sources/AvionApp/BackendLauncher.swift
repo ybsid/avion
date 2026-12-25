@@ -30,13 +30,13 @@ final class BackendLauncher {
     }
 
     private var startNocaScript: String? {
-        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("scripts/start-noca.zsh").path,
-           FileManager.default.fileExists(atPath: bundled) {
-            return bundled
-        }
         let local = "\(home)/.local/bin/start-noca.zsh"
         if FileManager.default.fileExists(atPath: local) {
             return local
+        }
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("scripts/start-noca.zsh").path,
+           FileManager.default.fileExists(atPath: bundled) {
+            return bundled
         }
         return nil
     }

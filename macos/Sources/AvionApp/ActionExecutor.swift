@@ -27,18 +27,23 @@ enum ActionExecutor {
         return AXIsProcessTrustedWithOptions(options)
     }
 
-    static func click(at point: CGPoint) throws {
+    static func click(at point: CGPoint, restoreCursor: Bool = true) throws {
         guard isAccessibilityTrusted() else { throw ActionError.accessibilityDenied }
-        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
-              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+        // Save the user's real hardware cursor so we can snap it right back in milliseconds.
+        let savedCursor = CGEvent(source: nil)?.location
+        Task { @MainActor in
+            ClickOverlay.moveVirtualCursor(to: point, click: true)
+        }
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
             throw ActionError.eventCreationFailed
         }
-        move.post(tap: .cghidEventTap)
-        usleep(80_000)
         down.post(tap: .cghidEventTap)
-        usleep(50_000)
+        usleep(30_000)
         up.post(tap: .cghidEventTap)
+        if restoreCursor, let saved = savedCursor {
+            CGWarpMouseCursorPosition(saved)
+        }
     }
 
     static func typeText(_ text: String, pressEnter: Bool = false) throws {
@@ -100,6 +105,27 @@ enum ActionExecutor {
             throw ActionError.eventCreationFailed
         }
         ev.post(tap: .cghidEventTap)
+    }
+
+    /// Explicitly releases modifier keys and left mouse button so aborts never leave inputs stuck.
+    static func releaseAllInputs() {
+        guard AXIsProcessTrusted() else { return }
+        let modifiers: [Int] = [
+            kVK_Command, kVK_RightCommand,
+            kVK_Shift, kVK_RightShift,
+            kVK_Option, kVK_RightOption,
+            kVK_Control, kVK_RightControl,
+        ]
+        for code in modifiers {
+            if let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: false) {
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        if let loc = CGEvent(source: nil)?.location,
+           let mouseUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left) {
+            mouseUp.post(tap: .cghidEventTap)
+        }
     }
 
     private static func keyCode(for name: String) -> CGKeyCode? {

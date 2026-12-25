@@ -5,6 +5,7 @@ struct HealthResponse: Decodable, Sendable {
     let sandbox: String
     let vm: String
     let services: [String: ServiceHealth]
+    let vision_direct: Bool?
 }
 
 struct ServiceHealth: Decodable, Sendable {
@@ -26,11 +27,37 @@ struct LogEntry: Identifiable, Sendable {
     let message: String
 }
 
+struct StepBadge: Identifiable, Sendable {
+    let id = UUID()
+    let icon: String
+    let label: String
+    let detail: String?
+    let isError: Bool
+    let isDone: Bool
+
+    init(icon: String, label: String, detail: String? = nil, isError: Bool = false, isDone: Bool = false) {
+        self.icon = icon
+        self.label = label
+        self.detail = detail
+        self.isError = isError
+        self.isDone = isDone
+    }
+}
+
+struct RoutinesResponse: Decodable, Sendable {
+    let items: [RoutineItem]
+}
+
+struct RoutineItem: Decodable, Identifiable, Sendable {
+    var id: String { name }
+    let name: String
+    let commands: String
+}
+
 struct PendingPrompt: Identifiable, Sendable {
     let id: String
     let question: String
 }
-
 
 struct HistoryResponse: Decodable, Sendable {
     let items: [HistoryItem]
@@ -45,7 +72,6 @@ struct HistoryItem: Decodable, Identifiable, Sendable {
     let created_at: String
     let updated_at: String
 }
-
 
 struct GroundTarget: Identifiable, Sendable {
     let id = UUID()

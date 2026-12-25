@@ -69,6 +69,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkey.registerOptionSpace { [weak self] in
             self?.togglePanel()
         }
+        hotkey.registerPushToTalk(
+            onPress: { [weak self] in
+                if let p = self?.panel, !p.isVisible {
+                    p.orderFrontRegardless()
+                }
+                NotificationCenter.default.post(name: NSNotification.Name("AvionPushToTalkDown"), object: nil)
+            },
+            onRelease: {
+                NotificationCenter.default.post(name: NSNotification.Name("AvionPushToTalkUp"), object: nil)
+            }
+        )
 
         if needsInitialSetup() {
             openSetupWizard()

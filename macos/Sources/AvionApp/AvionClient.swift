@@ -22,6 +22,42 @@ final class AvionClient: ObservableObject {
     private var visualCancelled: Bool = false
     @Published var historyItems: [HistoryItem] = []
     @Published var logs: [LogEntry] = []
+    @Published var stepBadges: [StepBadge] = []
+    @Published var routines: [RoutineItem] = []
+    @Published var activeMode: String = ""
+    @Published var lastProvider: String = ""
+    @Published var pendingReview: ReviewRequest?
+    private var reviewContinuation: CheckedContinuation<Bool, Never>?
+
+    func resolveReview(allow: Bool) {
+        pendingReview = nil
+        let cont = reviewContinuation
+        reviewContinuation = nil
+        cont?.resume(returning: allow)
+    }
+
+    private func requestReview(_ review: ReviewRequest) async -> Bool {
+        pendingReview = review
+        taskState = "review"
+        return await withCheckedContinuation { cont in
+            reviewContinuation = cont
+        }
+    }
+
+    var isVisionReady: Bool {
+        (health?.vision_direct == true) || (health?.ok == true)
+    }
+
+    var isBackendReachable: Bool {
+        health != nil
+    }
+
+    private func addStepBadge(icon: String, label: String, detail: String? = nil, isError: Bool = false, isDone: Bool = false) {
+        stepBadges.append(StepBadge(icon: icon, label: label, detail: detail, isError: isError, isDone: isDone))
+        if stepBadges.count > 16 {
+            stepBadges.removeFirst(stepBadges.count - 16)
+        }
+    }
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
@@ -61,6 +97,9 @@ final class AvionClient: ObservableObject {
         resultFacts.removeAll()
         toolOutputs.removeAll()
         logs.removeAll()
+        stepBadges.removeAll()
+        activeMode = "noca"
+        lastProvider = "noca"
         taskState = "starting"
         isRunning = true
 
@@ -92,9 +131,14 @@ final class AvionClient: ObservableObject {
     }
 
     func stopTask() async {
-        if taskState.hasPrefix("loop") {
+        ClickOverlay.dismissPointer()
+        if taskState.hasPrefix("loop") || taskState.hasPrefix("step") || taskState == "review" {
             visualCancelled = true
-            appendLog("control", "Visual loop cancel requested")
+            if pendingReview != nil {
+                resolveReview(allow: false)
+            }
+            ActionExecutor.releaseAllInputs()
+            appendLog("control", "Visual loop cancel requested (inputs released)")
             return
         }
         guard let taskID = currentTaskID,
@@ -289,6 +333,8 @@ final class AvionClient: ObservableObject {
               let url = URL(string: "\(baseURL)/vision/ask") else { return }
 
         isRunning = true
+        activeMode = "vision"
+        stepBadges.removeAll()
         taskState = "vision"
         resultSummary = ""
         resultFacts = []
@@ -321,7 +367,9 @@ final class AvionClient: ObservableObject {
             }
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let answer = (obj["answer"] as? String) ?? "(empty response)"
-                let model = (obj["model"] as? String) ?? "noca/general"
+                let model = (obj["model"] as? String) ?? "noca/vision"
+                let provider = (obj["provider"] as? String) ?? "vision"
+                lastProvider = provider
                 resultSummary = answer
                 taskState = "completed"
                 appendLog("vision", "Response from \(model)")
@@ -334,6 +382,19 @@ final class AvionClient: ObservableObject {
         isRunning = false
     }
 
+
+    func loadRoutines() async {
+        guard let url = URL(string: "\(baseURL)/routines") else { return }
+        var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            let res = try JSONDecoder().decode(RoutinesResponse.self, from: data)
+            routines = res.items
+        } catch {
+            // ignore silently on refresh
+        }
+    }
 
     func loadHistory() async {
         guard let url = URL(string: "\(baseURL)/history?limit=20") else { return }
@@ -461,6 +522,7 @@ final class AvionClient: ObservableObject {
                     logicalX: lx,
                     logicalY: ly
                 )
+                ClickOverlay.point(to: CGPoint(x: lx, y: ly), label: label)
                 taskState = "grounded"
                 appendLog("ground", "Found '\(label)' at (\(Int(lx)), \(Int(ly))) pt")
             } else {
@@ -500,12 +562,31 @@ final class AvionClient: ObservableObject {
 
         visualCancelled = false
         isRunning = true
+        activeMode = "vision"
+        lastProvider = ""
+        stepBadges.removeAll()
         resultSummary = ""
         resultFacts = []
         toolOutputs = []
         groundTarget = nil
         captureError = nil
         var history: [String] = []
+
+        // Session-scoped SCStream keeps frames hot in memory and stops automatically when done.
+        let streamSession = ScreenStreamSession()
+        var streamActive = false
+        do {
+            try await streamSession.start(maxWidth: 896, jpegQuality: 0.52, fps: 5)
+            streamActive = true
+        } catch {
+            appendLog("screen", "SCStream unavailable, falling back to one-shot capture")
+        }
+        defer {
+            ActionExecutor.releaseAllInputs()
+            if streamActive {
+                Task { await streamSession.stop() }
+            }
+        }
 
         for step in 1...maxSteps {
             if visualCancelled || Task.isCancelled {
@@ -515,9 +596,14 @@ final class AvionClient: ObservableObject {
             }
 
             taskState = "step \(step)/\(maxSteps)"
+            let capStart = CFAbsoluteTimeGetCurrent()
             let frame: CapturedFrame
             do {
-                frame = try await ScreenCaptureService.captureMainDisplay()
+                if streamActive {
+                    frame = try await streamSession.latestFrame(waitUpTo: 0.8)
+                } else {
+                    frame = try await ScreenCaptureService.captureMainDisplay()
+                }
                 latestFrame = frame
             } catch {
                 captureError = error.localizedDescription
@@ -525,9 +611,10 @@ final class AvionClient: ObservableObject {
                 appendLog("error", "Capture failed: \(error.localizedDescription)")
                 break
             }
+            let capMs = Int((CFAbsoluteTimeGetCurrent() - capStart) * 1000)
 
             var req = URLRequest(url: url)
-        AvionAuth.attach(to: &req)
+            AvionAuth.attach(to: &req)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let body: [String: Any] = [
@@ -540,6 +627,7 @@ final class AvionClient: ObservableObject {
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
+            let llmStart = CFAbsoluteTimeGetCurrent()
             guard let (data, resp) = try? await URLSession.shared.data(for: req),
                   let http = resp as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
@@ -548,11 +636,13 @@ final class AvionClient: ObservableObject {
                 appendLog("error", "Step \(step): vision/step request failed")
                 break
             }
-
+            let llmMs = Int((CFAbsoluteTimeGetCurrent() - llmStart) * 1000)
+            let provider = (obj["provider"] as? String) ?? "vision"
             let thought = (obj["thought"] as? String) ?? ""
-            if !thought.isEmpty {
-                appendLog("think", "S\(step): \(thought)")
-            }
+            lastProvider = provider
+            let timing = "cap \(capMs)ms · llm \(llmMs)ms · \(provider)"
+            appendLog("think", thought.isEmpty ? "S\(step) (\(timing))" : "S\(step) (\(timing)): \(thought)")
+            addStepBadge(icon: "eye", label: "S\(step)", detail: "\(llmMs)ms")
 
             let actions: [[String: Any]]
             if let batch = obj["actions"] as? [[String: Any]], !batch.isEmpty {
@@ -581,6 +671,17 @@ final class AvionClient: ObservableObject {
                         let xn = (item["x_norm"] as? Double) ?? 0
                         let yn = (item["y_norm"] as? Double) ?? 0
                         let label = (item["label"] as? String) ?? "target"
+                        if let review = SafetyGate.assessClick(label: label) {
+                            let allowed = await requestReview(review)
+                            if !allowed {
+                                taskState = "stopped"
+                                resultSummary = "Blocked: \(review.actionSummary)"
+                                addStepBadge(icon: "hand.raised.fill", label: "Blocked", isError: true)
+                                isRunning = false
+                                return
+                            }
+                            taskState = "step \(step)/\(maxSteps)"
+                        }
                         groundTarget = GroundTarget(label: label, xNorm: xn, yNorm: yn, logicalX: lx, logicalY: ly)
                         let pt = CGPoint(x: lx, y: ly)
                         ClickOverlay.flash(at: pt)
@@ -588,25 +689,51 @@ final class AvionClient: ObservableObject {
                         let note = "click '\(label)' at (\(Int(lx)), \(Int(ly)))"
                         history.append(note)
                         appendLog("click", "S\(step): \(note)")
+                        addStepBadge(icon: "cursorarrow.click", label: label)
                     case "type":
                         let txt = (item["text"] as? String) ?? ""
                         let enter = (item["press_enter"] as? Bool) ?? false
+                        if let review = SafetyGate.assessTypedText(txt) {
+                            let allowed = await requestReview(review)
+                            if !allowed {
+                                taskState = "stopped"
+                                resultSummary = "Blocked: \(review.actionSummary)"
+                                addStepBadge(icon: "hand.raised.fill", label: "Blocked", isError: true)
+                                isRunning = false
+                                return
+                            }
+                            taskState = "step \(step)/\(maxSteps)"
+                        }
                         try ActionExecutor.typeText(txt, pressEnter: enter)
                         let note = "type '\(txt)'\(enter ? " + Enter" : "")"
                         history.append(note)
                         appendLog("type", "S\(step): \(note)")
+                        addStepBadge(icon: "keyboard", label: txt.count > 18 ? String(txt.prefix(18)) + "…" : txt)
                     case "hotkey":
                         let keys = (item["keys"] as? [String]) ?? []
+                        if let review = SafetyGate.assessHotkey(keys) {
+                            let allowed = await requestReview(review)
+                            if !allowed {
+                                taskState = "stopped"
+                                resultSummary = "Blocked: \(review.actionSummary)"
+                                addStepBadge(icon: "hand.raised.fill", label: "Blocked", isError: true)
+                                isRunning = false
+                                return
+                            }
+                            taskState = "step \(step)/\(maxSteps)"
+                        }
                         try ActionExecutor.pressHotkey(keys)
                         let note = "hotkey \(keys.joined(separator: "+"))"
                         history.append(note)
                         appendLog("key", "S\(step): \(note)")
+                        addStepBadge(icon: "command", label: keys.joined(separator: "+"))
                     case "scroll":
                         let dy = Int32((item["dy"] as? Double) ?? -250)
                         try ActionExecutor.scroll(dy: dy)
                         let note = "scroll dy=\(dy)"
                         history.append(note)
                         appendLog("scroll", "S\(step): \(note)")
+                        addStepBadge(icon: "arrow.up.and.down", label: dy < 0 ? "Scroll ↓" : "Scroll ↑")
                     case "wait":
                         let secs = min(2.0, max(0.15, (item["seconds"] as? Double) ?? 0.35))
                         try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
@@ -616,6 +743,7 @@ final class AvionClient: ObservableObject {
                         resultSummary = summary
                         taskState = "completed"
                         appendLog("done", summary)
+                        addStepBadge(icon: "checkmark", label: "Done", isDone: true)
                         isRunning = false
                         return
                     case "fail":
@@ -623,6 +751,7 @@ final class AvionClient: ObservableObject {
                         resultSummary = reason
                         taskState = "failed"
                         appendLog("error", reason)
+                        addStepBadge(icon: "exclamationmark.triangle", label: "Failed", isError: true)
                         isRunning = false
                         return
                     default:
@@ -640,7 +769,11 @@ final class AvionClient: ObservableObject {
                 }
             }
 
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            if streamActive {
+                await streamSession.waitForChange(after: frame.frameHash, timeout: 0.45)
+            } else {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
         }
 
         if taskState.hasPrefix("step") {
@@ -651,9 +784,322 @@ final class AvionClient: ObservableObject {
     }
 
 
+    private func extractPointTarget(from raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"(?i)^(?:where\s+(?:should|do|can)\s+i\s+click\s+(?:to\s+|for\s+|on\s+)?)"#,
+            #"(?i)^(?:where\s+to\s+click\s+(?:to\s+|for\s+|on\s+)?)"#,
+            #"(?i)^(?:where(?:'s|\s+is|\s+are)\s+(?:the\s+)?)"#,
+            #"(?i)^(?:point\s+(?:me\s+)?(?:to|at)\s+(?:the\s+)?)"#,
+            #"(?i)^(?:show\s+me\s+where\s+(?:to\s+click\s+(?:to\s+|for\s+)?|the\s+)?)"#,
+            #"(?i)^(?:highlight|locate|find)\s+(?:the\s+)?"#,
+        ]
+        for pat in patterns {
+            s = s.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+        }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: " ?!.\"'"))
+        return s.isEmpty ? raw : s
+    }
+
+    func pointToElement(prompt: String) async {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let targetHint = extractPointTarget(from: trimmed)
+        ClickOverlay.dismissPointer()
+        resultSummary = ""
+        captureError = nil
+        stepBadges.removeAll()
+        activeMode = "vision"
+
+        // 1) Try native macOS Accessibility first (<10ms, zero LLM).
+        let t0 = CFAbsoluteTimeGetCurrent()
+        if let match = AccessibilityService.findElement(matching: targetHint) {
+            let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+            ClickOverlay.point(to: match.center, label: match.label)
+            activeMode = "fast"
+            lastProvider = "ax-native"
+            resultSummary = "Pointing to \(match.label)."
+            taskState = "completed"
+            addStepBadge(icon: "arrow.turn.down.right", label: match.label, detail: "\(ms)ms", isDone: true)
+            appendLog("fast", "Pointed via AX to '\(match.label)' in \(ms)ms")
+            return
+        }
+
+        // 2) Fall back to /vision/ground for web apps & canvases.
+        isRunning = true
+        taskState = "grounding"
+        let frame: CapturedFrame
+        do {
+            frame = try await ScreenCaptureService.captureMainDisplay()
+            latestFrame = frame
+        } catch {
+            captureError = error.localizedDescription
+            taskState = "failed"
+            isRunning = false
+            return
+        }
+
+        guard let url = URL(string: "\(baseURL)/vision/ground") else {
+            isRunning = false
+            return
+        }
+        var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "prompt": targetHint,
+            "image_base64": frame.jpegData.base64EncodedString(),
+            "model": "noca/vision",
+            "logical_width": frame.logicalWidth,
+            "logical_height": frame.logicalHeight,
+            "pixel_width": frame.pixelWidth,
+            "pixel_height": frame.pixelHeight,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        let llmStart = CFAbsoluteTimeGetCurrent()
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let llmMs = Int((CFAbsoluteTimeGetCurrent() - llmStart) * 1000)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                taskState = "failed"
+                resultSummary = "Couldn't locate '\(targetHint)' on screen."
+                isRunning = false
+                return
+            }
+            let provider = (obj["provider"] as? String) ?? "vision"
+            lastProvider = provider
+            if (obj["found"] as? Bool) == true,
+               let lx = obj["logical_x"] as? Double,
+               let ly = obj["logical_y"] as? Double {
+                let label = (obj["label"] as? String) ?? targetHint
+                ClickOverlay.point(to: CGPoint(x: lx, y: ly), label: label)
+                resultSummary = "Pointing to \(label)."
+                taskState = "completed"
+                addStepBadge(icon: "arrow.turn.down.right", label: label, detail: "\(llmMs)ms", isDone: true)
+                appendLog("ground", "Pointed to '\(label)' at (\(Int(lx)), \(Int(ly))) via \(provider) in \(llmMs)ms")
+            } else {
+                taskState = "idle"
+                resultSummary = "Couldn't spot '\(targetHint)' on screen."
+            }
+        } catch {
+            taskState = "failed"
+            captureError = error.localizedDescription
+        }
+        isRunning = false
+    }
+
+    private func handleSelectedText(instruction: String) async -> Bool {
+        AppDelegate.yieldFocusToLastApp()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let axSelected = AccessibilityService.selectedText()
+        let sourceLabel: String
+        let text: String
+        if let axSelected, !axSelected.isEmpty {
+            text = axSelected
+            sourceLabel = "selection"
+        } else if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !clip.isEmpty {
+            text = clip
+            sourceLabel = "clipboard"
+        } else {
+            return false
+        }
+
+        guard let url = URL(string: "\(baseURL)/text/ask") else { return false }
+        isRunning = true
+        activeMode = "fast"
+        taskState = "thinking"
+        resultSummary = ""
+        stepBadges.removeAll()
+        addStepBadge(icon: "doc.text", label: sourceLabel)
+
+        var req = URLRequest(url: url)
+        AvionAuth.attach(to: &req)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["prompt": instruction, "text": text])
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                taskState = "failed"
+                isRunning = false
+                return true
+            }
+            let answer = (obj["answer"] as? String) ?? ""
+            lastProvider = (obj["provider"] as? String) ?? "gemini-direct"
+            resultSummary = answer
+            taskState = "completed"
+            addStepBadge(icon: "sparkles", label: "Done", detail: "\(ms)ms", isDone: true)
+            appendLog("fast", "Text action via \(sourceLabel) in \(ms)ms")
+        } catch {
+            taskState = "failed"
+            captureError = error.localizedDescription
+        }
+        isRunning = false
+        return true
+    }
+
+    private func handleWindowSnap(raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Hide other apps
+        if low == "hide others" || low == "hide everything else" || low == "focus window" {
+            NSWorkspace.shared.hideOtherApplications()
+            activeMode = "fast"
+            lastProvider = "ax-native"
+            resultSummary = "Hid other apps."
+            taskState = "completed"
+            stepBadges.removeAll()
+            addStepBadge(icon: "eye.slash", label: "Focused", isDone: true)
+            return true
+        }
+
+        let map: [(patterns: [String], layout: String)] = [
+            (["snap left", "left half", "move left", "tile left", "window left"], "left"),
+            (["snap right", "right half", "move right", "tile right", "window right"], "right"),
+            (["snap top", "top half"], "top"),
+            (["snap bottom", "bottom half"], "bottom"),
+            (["center window", "snap center", "center this window"], "center"),
+            (["maximize window", "maximize", "fill screen", "snap full", "make it bigger"], "max"),
+            (["fullscreen", "full screen", "enter fullscreen"], "fullscreen"),
+        ]
+        for entry in map where entry.patterns.contains(low) {
+            AppDelegate.yieldFocusToLastApp()
+            if let msg = AccessibilityService.snapWindow(layout: entry.layout) {
+                activeMode = "fast"
+                lastProvider = "ax-native"
+                resultSummary = msg
+                taskState = "completed"
+                stepBadges.removeAll()
+                addStepBadge(icon: "rectangle.split.2x1", label: entry.layout.capitalized, isDone: true)
+                return true
+            }
+        }
+
+        // Pair snap: "safari left, vs code right" or "put safari left"
+        let parts = low.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var didAny = false
+        var msgs: [String] = []
+        for part in parts {
+            let tokens = part.replacingOccurrences(of: "put ", with: "").split(separator: " ").map(String.init)
+            guard tokens.count >= 2, let last = tokens.last, ["left", "right", "top", "bottom", "center", "max", "fullscreen"].contains(last) else {
+                continue
+            }
+            let appName = tokens.dropLast().joined(separator: " ")
+            if let msg = AccessibilityService.snapWindow(layout: last, appName: appName) {
+                msgs.append(msg)
+                didAny = true
+            }
+        }
+        if didAny {
+            activeMode = "fast"
+            lastProvider = "ax-native"
+            resultSummary = msgs.joined(separator: " ")
+            taskState = "completed"
+            stepBadges.removeAll()
+            addStepBadge(icon: "rectangle.split.2x1", label: "Tiled", isDone: true)
+            return true
+        }
+        return false
+    }
+
     func runSmart(prompt: String) async {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let url = URL(string: "\(baseURL)/route") else { return }
+
+        let lower = trimmed.lowercased()
+
+        // 0) Instant native window snapping
+        if handleWindowSnap(raw: trimmed) {
+            return
+        }
+
+        // 0b) Instant selected-text / clipboard LLM actions (no screenshot needed)
+        let textTriggers = [
+            "explain this", "summarize this", "summary of this",
+            "fix grammar", "proofread", "rewrite this",
+            "translate this", "what does this mean", "tldr", "tl;dr",
+        ]
+        if textTriggers.contains(where: { lower.contains($0) }) {
+            if await handleSelectedText(instruction: trimmed) {
+                return
+            }
+        }
+
+        // Visual pointer line for "where should i click / point to / show me where / where is"
+        let pointTriggers = [
+            "where should i click",
+            "where do i click",
+            "where to click",
+            "where is ",
+            "where's ",
+            "point to ",
+            "point at ",
+            "show me where",
+            "highlight ",
+            "locate ",
+        ]
+        if pointTriggers.contains(where: { lower.contains($0) }) {
+            await pointToElement(prompt: trimmed)
+            return
+        }
+
+        // Fast native macOS Accessibility path for "click/press/tap <label>" (<10ms, zero LLM).
+        let clickPrefixes = ["click ", "press ", "tap "]
+        if let prefix = clickPrefixes.first(where: { lower.hasPrefix($0) }) {
+            let targetLabel = String(trimmed.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            if !targetLabel.isEmpty {
+                AppDelegate.yieldFocusToLastApp()
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                let t0 = CFAbsoluteTimeGetCurrent()
+                if let match = AccessibilityService.findElement(matching: targetLabel) {
+                    let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                    if let review = SafetyGate.assessClick(label: match.label) {
+                        let allowed = await requestReview(review)
+                        if !allowed {
+                            taskState = "stopped"
+                            resultSummary = "Blocked: \(review.actionSummary)"
+                            addStepBadge(icon: "hand.raised.fill", label: "Blocked", isError: true)
+                            return
+                        }
+                    }
+                    // Move Avion's separate glowing virtual cursor & try invisible AX press first (real mouse stays put!).
+                    ClickOverlay.moveVirtualCursor(to: match.center, click: true)
+                    if AccessibilityService.pressElement(matching: targetLabel) != nil {
+                        activeMode = "fast"
+                        lastProvider = "ax-invisible"
+                        stepBadges.removeAll()
+                        resultSummary = "Pressed \(match.label)."
+                        taskState = "completed"
+                        addStepBadge(icon: "cursorarrow.click", label: match.label, detail: "\(ms)ms", isDone: true)
+                        appendLog("fast", "AX pressed '\(match.label)' invisibly in \(ms)ms")
+                        return
+                    }
+                    ClickOverlay.flash(at: match.center)
+                    do {
+                        try ActionExecutor.click(at: match.center, restoreCursor: true)
+                        activeMode = "fast"
+                        lastProvider = "ax-native"
+                        stepBadges.removeAll()
+                        resultSummary = "Clicked \(match.label)."
+                        taskState = "completed"
+                        addStepBadge(icon: "cursorarrow.click", label: match.label, detail: "\(ms)ms", isDone: true)
+                        appendLog("fast", "AX clicked '\(match.label)' in \(ms)ms")
+                        return
+                    } catch {
+                        appendLog("error", "AX click failed: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
 
         var req = URLRequest(url: url)
         AvionAuth.attach(to: &req)
@@ -668,8 +1114,12 @@ final class AvionClient: ObservableObject {
            let mode = obj["mode"] as? String {
             switch mode {
             case "instant":
+                activeMode = "fast"
+                lastProvider = "local"
+                stepBadges.removeAll()
                 let summary = (obj["summary"] as? String) ?? "Done."
                 resultSummary = summary
+                addStepBadge(icon: "bolt.fill", label: "Instant", isDone: true)
                 resultFacts = []
                 toolOutputs = []
                 taskState = "completed"
