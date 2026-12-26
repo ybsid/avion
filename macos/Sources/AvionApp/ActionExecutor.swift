@@ -31,9 +31,6 @@ enum ActionExecutor {
         guard isAccessibilityTrusted() else { throw ActionError.accessibilityDenied }
         // Save the user's real hardware cursor so we can snap it right back in milliseconds.
         let savedCursor = CGEvent(source: nil)?.location
-        Task { @MainActor in
-            ClickOverlay.moveVirtualCursor(to: point, click: true)
-        }
         guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
             throw ActionError.eventCreationFailed

@@ -198,6 +198,16 @@ async def ws_task_stream(ws: WebSocket, task_id: str) -> None:
         controller.cancel()
 
 
+def _parse_answer_and_caption(raw: str) -> tuple[str, str]:
+    cleaned = raw.strip()
+    parsed = _extract_json_object(cleaned)
+    if isinstance(parsed, dict) and isinstance(parsed.get("answer"), str):
+        ans = parsed["answer"].strip()
+        cap = str(parsed.get("caption") or "").strip()
+        return ans, cap
+    return cleaned, ""
+
+
 @app.post("/vision/ask")
 async def vision_ask(req: VisionAskRequest) -> dict[str, Any]:
     dim_note = ""
@@ -206,9 +216,15 @@ async def vision_ask(req: VisionAskRequest) -> dict[str, Any]:
             f" (Image size: {req.pixel_width}x{req.pixel_height}px; "
             f"macOS logical screen: {int(req.logical_width)}x{int(req.logical_height)}pt.)"
         )
+    system_prompt = (
+        "You are Avion, a concise macOS screen assistant. "
+        "Reply ONLY with valid JSON (no markdown fences): "
+        '{"answer": "<normal complete answer>", "caption": "<ultra-short definitive answer, 1-5 words max, e.g. \'Wikipedia\' or \'72%\', NO filler like \'The heading is\'>"}.'
+    )
     payload = {
         "model": req.model,
         "messages": [
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [
@@ -218,7 +234,7 @@ async def vision_ask(req: VisionAskRequest) -> dict[str, Any]:
                         "image_url": {"url": f"data:image/jpeg;base64,{req.image_base64}"},
                     },
                 ],
-            }
+            },
         ],
         "max_tokens": 1024,
     }
@@ -229,13 +245,14 @@ async def vision_ask(req: VisionAskRequest) -> dict[str, Any]:
 
     choices = data.get("choices") or []
     message = choices[0].get("message", {}) if choices else {}
-    answer = message.get("content") or message.get("reasoning_content") or ""
-    clean_answer = answer.strip()
+    raw_answer = (message.get("content") or message.get("reasoning_content") or "").strip()
+    clean_answer, short_caption = _parse_answer_and_caption(raw_answer)
     upsert_history(f"vision-{uuid.uuid4().hex[:8]}", "vision", req.prompt, "completed", clean_answer)
     return {
         "model": data.get("model", req.model),
         "provider": used_provider,
         "answer": clean_answer,
+        "caption": short_caption,
         "usage": data.get("usage"),
     }
 
@@ -338,6 +355,7 @@ async def vision_step(req: VisionStepRequest) -> dict[str, Any]:
         "Return a short, confident BATCH of 1 to 4 sequential actions to make fast progress before re-checking the screen. "
         "Example: to open a site in the active browser, chain [hotkey cmd+t, wait 0.25, type https://example.com enter=true]. "
         "If the goal is ALREADY visually satisfied, return actions with a single done action. "
+        "Do NOT repeat the exact same click from prior actions unless the screen clearly did not respond. "
         "Reply ONLY with valid JSON (no markdown, no extra text):\n"
         '{"thought":"<brief>","actions":[ ... ]}\n'
         "Allowed action objects:\n"
@@ -346,7 +364,7 @@ async def vision_step(req: VisionStepRequest) -> dict[str, Any]:
         '3) {"action":"hotkey","keys":["cmd","t"]}\n'
         '4) {"action":"scroll","dy":<-500..500 integer, negative scrolls down>}\n'
         '5) {"action":"wait","seconds":<0.15-2.0>}\n'
-        '6) {"action":"done","summary":"<result>"}\n'
+        '6) {"action":"done","summary":"<result>","caption":"<1-5 word definitive answer, e.g. \'Wikipedia\', no filler>"}\n'
         '7) {"action":"fail","reason":"<why>"}'
     )
     hist_text = "\n".join(f"- {h}" for h in req.history[-8:]) if req.history else "(none yet)"
@@ -366,7 +384,7 @@ async def vision_step(req: VisionStepRequest) -> dict[str, Any]:
                 ],
             },
         ],
-        "max_tokens": 384,
+        "max_tokens": 512,
         "temperature": 0.0,
     }
     try:
@@ -772,7 +790,11 @@ async def text_ask(req: TextAskRequest) -> dict[str, Any]:
         "messages": [
             {
                 "role": "system",
-                "content": "You are Avion, a concise macOS assistant. Answer clearly and directly based on the provided selected/clipboard text.",
+                "content": (
+                    "You are Avion, a concise macOS assistant. Answer clearly and directly based on the provided selected/clipboard text. "
+                    "Reply ONLY with valid JSON (no markdown fences): "
+                    '{"answer": "<normal concise answer>", "caption": "<ultra-short definitive answer, 1-5 words max, e.g. \'Wikipedia\' or \'72%\', no filler phrases like \'The answer is\'>"}'
+                ),
             },
             {
                 "role": "user",
@@ -789,10 +811,12 @@ async def text_ask(req: TextAskRequest) -> dict[str, Any]:
 
     choices = data.get("choices") or []
     message = choices[0].get("message", {}) if choices else {}
-    answer = (message.get("content") or message.get("reasoning_content") or "").strip()
+    raw = (message.get("content") or message.get("reasoning_content") or "").strip()
+    answer, caption = _parse_answer_and_caption(raw)
     upsert_history(f"text-{uuid.uuid4().hex[:8]}", "text", req.prompt, "completed", answer)
     return {
         "model": data.get("model", "gemini-flash-lite-latest"),
         "provider": used_provider,
         "answer": answer,
+        "caption": caption,
     }

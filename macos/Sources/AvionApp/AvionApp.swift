@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var localKeyMonitor: Any?
     private var appActivateObserver: Any?
     static var lastExternalApp: NSRunningApplication?
+    static weak var sharedPanel: NSPanel?
+    static var orbAlignedToTrailingEdge: Bool = false
 
     static func yieldFocusToLastApp() {
         if let app = lastExternalApp, !app.isTerminated {
@@ -109,9 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.level = .floating
         p.backgroundColor = .clear
         p.isOpaque = false
-        p.hasShadow = true
+        p.hasShadow = false
         p.hidesOnDeactivate = false
-        p.isMovableByWindowBackground = true
+        p.isMovableByWindowBackground = false
         p.setFrameAutosaveName("AvionFloatingPanel")
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -124,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         panel = p
+        Self.sharedPanel = p
     }
 
     private func setupMenuBar() {
@@ -241,11 +244,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func togglePanel() {
         guard let panel else { return }
-        if panel.isVisible {
-            panel.orderOut(nil)
+        if !panel.isVisible {
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            NotificationCenter.default.post(name: NSNotification.Name("AvionExpandCommandBar"), object: nil)
         } else {
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            NotificationCenter.default.post(name: NSNotification.Name("AvionToggleCommandBar"), object: nil)
         }
     }
 }

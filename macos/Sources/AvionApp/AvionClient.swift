@@ -12,6 +12,7 @@ final class AvionClient: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var pendingPrompt: PendingPrompt?
     @Published var resultSummary: String = ""
+    @Published var resultCaption: String = ""
     @Published var resultFacts: [String] = []
     @Published var toolOutputs: [String] = []
     @Published var latestFrame: CapturedFrame?
@@ -93,6 +94,7 @@ final class AvionClient: ObservableObject {
 
         disconnectWebSocket()
         pendingPrompt = nil
+        resultCaption = ""
         resultSummary = ""
         resultFacts.removeAll()
         toolOutputs.removeAll()
@@ -336,6 +338,7 @@ final class AvionClient: ObservableObject {
         activeMode = "vision"
         stepBadges.removeAll()
         taskState = "vision"
+        resultCaption = ""
         resultSummary = ""
         resultFacts = []
         toolOutputs = []
@@ -367,9 +370,11 @@ final class AvionClient: ObservableObject {
             }
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let answer = (obj["answer"] as? String) ?? "(empty response)"
+                let caption = (obj["caption"] as? String) ?? ""
                 let model = (obj["model"] as? String) ?? "noca/vision"
                 let provider = (obj["provider"] as? String) ?? "vision"
                 lastProvider = provider
+                resultCaption = caption
                 resultSummary = answer
                 taskState = "completed"
                 appendLog("vision", "Response from \(model)")
@@ -565,6 +570,7 @@ final class AvionClient: ObservableObject {
         activeMode = "vision"
         lastProvider = ""
         stepBadges.removeAll()
+        resultCaption = ""
         resultSummary = ""
         resultFacts = []
         toolOutputs = []
@@ -616,6 +622,7 @@ final class AvionClient: ObservableObject {
             var req = URLRequest(url: url)
             AvionAuth.attach(to: &req)
             req.httpMethod = "POST"
+            req.timeoutInterval = 22
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let body: [String: Any] = [
                 "goal": trimmed,
@@ -684,7 +691,13 @@ final class AvionClient: ObservableObject {
                         }
                         groundTarget = GroundTarget(label: label, xNorm: xn, yNorm: yn, logicalX: lx, logicalY: ly)
                         let pt = CGPoint(x: lx, y: ly)
-                        ClickOverlay.flash(at: pt)
+                        let flight = ClickOverlay.moveVirtualCursor(to: pt, click: true, label: label)
+                        try? await Task.sleep(nanoseconds: UInt64(flight * 1_000_000_000))
+                        let orbPanel = AppDelegate.sharedPanel
+                        let prevIgnore = orbPanel?.ignoresMouseEvents ?? false
+                        orbPanel?.ignoresMouseEvents = true
+                        try? await Task.sleep(nanoseconds: 15_000_000)
+                        defer { orbPanel?.ignoresMouseEvents = prevIgnore }
                         try ActionExecutor.click(at: pt)
                         let note = "click '\(label)' at (\(Int(lx)), \(Int(ly)))"
                         history.append(note)
@@ -740,6 +753,8 @@ final class AvionClient: ObservableObject {
                         history.append("wait \(secs)s")
                     case "done":
                         let summary = (item["summary"] as? String) ?? "Done."
+                        let caption = (item["caption"] as? String) ?? ""
+                        resultCaption = caption
                         resultSummary = summary
                         taskState = "completed"
                         appendLog("done", summary)
@@ -770,7 +785,7 @@ final class AvionClient: ObservableObject {
             }
 
             if streamActive {
-                await streamSession.waitForChange(after: frame.frameHash, timeout: 0.45)
+                await streamSession.waitForChange(after: frame.frameHash, timeout: 0.70)
             } else {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -807,6 +822,7 @@ final class AvionClient: ObservableObject {
 
         let targetHint = extractPointTarget(from: trimmed)
         ClickOverlay.dismissPointer()
+        resultCaption = ""
         resultSummary = ""
         captureError = nil
         stepBadges.removeAll()
@@ -913,6 +929,7 @@ final class AvionClient: ObservableObject {
         isRunning = true
         activeMode = "fast"
         taskState = "thinking"
+        resultCaption = ""
         resultSummary = ""
         stepBadges.removeAll()
         addStepBadge(icon: "doc.text", label: sourceLabel)
@@ -934,7 +951,9 @@ final class AvionClient: ObservableObject {
                 return true
             }
             let answer = (obj["answer"] as? String) ?? ""
+            let caption = (obj["caption"] as? String) ?? ""
             lastProvider = (obj["provider"] as? String) ?? "gemini-direct"
+            resultCaption = caption
             resultSummary = answer
             taskState = "completed"
             addStepBadge(icon: "sparkles", label: "Done", detail: "\(ms)ms", isDone: true)
@@ -1072,7 +1091,8 @@ final class AvionClient: ObservableObject {
                         }
                     }
                     // Move Avion's separate glowing virtual cursor & try invisible AX press first (real mouse stays put!).
-                    ClickOverlay.moveVirtualCursor(to: match.center, click: true)
+                    let flight = ClickOverlay.moveVirtualCursor(to: match.center, click: true, label: match.label)
+                    try? await Task.sleep(nanoseconds: UInt64(flight * 1_000_000_000))
                     if AccessibilityService.pressElement(matching: targetLabel) != nil {
                         activeMode = "fast"
                         lastProvider = "ax-invisible"
@@ -1085,6 +1105,11 @@ final class AvionClient: ObservableObject {
                     }
                     ClickOverlay.flash(at: match.center)
                     do {
+                        let orbPanel = AppDelegate.sharedPanel
+                        let prevIgnore = orbPanel?.ignoresMouseEvents ?? false
+                        orbPanel?.ignoresMouseEvents = true
+                        try? await Task.sleep(nanoseconds: 15_000_000)
+                        defer { orbPanel?.ignoresMouseEvents = prevIgnore }
                         try ActionExecutor.click(at: match.center, restoreCursor: true)
                         activeMode = "fast"
                         lastProvider = "ax-native"

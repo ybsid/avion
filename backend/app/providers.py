@@ -51,7 +51,7 @@ def _get_http_client() -> Any:
         try:
             import httpx  # type: ignore
 
-            _http_client = httpx.Client(timeout=45.0)
+            _http_client = httpx.Client(timeout=18.0)
         except Exception:
             _http_client = False
     return _http_client
@@ -61,7 +61,7 @@ def _post_json(
     url: str,
     payload: dict[str, Any],
     headers: dict[str, str] | None = None,
-    timeout: float = 45.0,
+    timeout: float = 18.0,
 ) -> dict[str, Any]:
     req_headers = {"Content-Type": "application/json"}
     if headers:
@@ -90,7 +90,7 @@ def _post_json(
 
 def call_vision(
     payload: dict[str, Any],
-    timeout: float = 45.0,
+    timeout: float = 18.0,
     prefer_direct: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """Call Gemini Flash Lite directly when a Keychain/env key is present, falling back to NOCA router."""
